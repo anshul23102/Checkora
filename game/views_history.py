@@ -31,8 +31,10 @@ from django.http import HttpResponse, JsonResponse
 from django.shortcuts import render
 from django.utils import timezone
 from django.views.decorators.http import require_GET, require_POST
+from django.core.exceptions import PermissionDenied
 
 from game.models import GameRecord
+from game.auth_checks import check_game_ownership, require_game_authorization
 
 
 def _normalize_pgn(pgn: str) -> str:
@@ -154,37 +156,28 @@ def api_history(request):
 # ---------------------------------------------------------------------------
 
 @require_GET
+@require_game_authorization
 def api_replay_pgn(request, game_id: int):
     """
     GET /api/history/<game_id>/pgn/
 
-    Returns the PGN of a specific game owned by the current session.
+    Returns the PGN of a specific game owned by the current user.
+
+    SECURITY: User must be authenticated and must be the owner of the game.
+    Raises PermissionDenied (403) if user is not authorized.
 
     Response shape (success)
     ------------------------
     { "pgn": "[Event ...] 1. e4 e5 ..." }
 
-    Response shape (error / expired)
-    ---------------------------------
-    { "error": "Game not found or has expired." }
+    Response shape (error)
+    ----------------------
+    { "error": "Not authorized to access this game." } - 403
+    { "error": "Game not found or has expired." } - 404
+    { "error": "Unauthorized" } - 401
     """
-    if request.user.is_authenticated:
-        query = Q(user=request.user) | Q(session_key=request.session.session_key)
-    else:
-        if not request.session.session_key:
-            return JsonResponse({"error": "Game not found or has expired."}, status=404)
-        query = Q(session_key=request.session.session_key)
-
-    now = timezone.now()
-    try:
-        record = GameRecord.objects.get(
-            query,
-            pk=game_id,
-            expires_at__gt=now,
-        )
-    except GameRecord.DoesNotExist:
-        return JsonResponse({"error": "Game not found or has expired."}, status=404)
-
+    # At this point, request.authorized_game contains the verified GameRecord
+    record = request.authorized_game
     pgn = _normalize_pgn(record.pgn)
     return JsonResponse({"pgn": pgn})
 
@@ -194,29 +187,19 @@ def api_replay_pgn(request, game_id: int):
 # ---------------------------------------------------------------------------
 
 @require_GET
+@require_game_authorization
 def api_download_pgn(request, game_id: int):
     """
     GET /api/history/<game_id>/download/
 
     Streams the game's PGN as a downloadable .pgn file.
-    Returns 404 if the game doesn't belong to this session or has expired.
-    """
-    if request.user.is_authenticated:
-        query = Q(user=request.user) | Q(session_key=request.session.session_key)
-    else:
-        if not request.session.session_key:
-            return HttpResponse("Game not found or has expired.", status=404)
-        query = Q(session_key=request.session.session_key)
 
-    now = timezone.now()
-    try:
-        record = GameRecord.objects.get(
-            query,
-            pk=game_id,
-            expires_at__gt=now,
-        )
-    except GameRecord.DoesNotExist:
-        return HttpResponse("Game not found or has expired.", status=404)
+    SECURITY: User must be authenticated and must be the owner of the game.
+    Returns 403 if user is not authorized.
+    Returns 404 if the game doesn't exist or has expired.
+    """
+    # At this point, request.authorized_game contains the verified GameRecord
+    record = request.authorized_game
 
     filename = (
         f"checkora_{record.created_at.strftime('%Y%m%d_%H%M%S')}"
